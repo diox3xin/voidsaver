@@ -450,6 +450,32 @@ function parseJsonBody(body) {
     }
 }
 
+function flattenPromptText(value) {
+    if (!value) return '';
+    if (typeof value === 'string') return value;
+    if (Array.isArray(value)) return value.map(flattenPromptText).filter(Boolean).join('\n');
+    if (typeof value === 'object') {
+        return [value.text, value.content, value.reasoning, value.reasoning_content, value.input]
+            .map(flattenPromptText)
+            .filter(Boolean)
+            .join('\n');
+    }
+    return '';
+}
+
+function estimateRequestInputTokens(body) {
+    if (!body) return 0;
+    const parts = [];
+    if (body.system) parts.push(flattenPromptText(body.system));
+    if (body.prompt) parts.push(flattenPromptText(body.prompt));
+    if (body.input) parts.push(flattenPromptText(body.input));
+    if (body.messages) parts.push(flattenPromptText(body.messages));
+    if (body.tools) parts.push(JSON.stringify(body.tools));
+    if (body.functions) parts.push(JSON.stringify(body.functions));
+    const text = parts.filter(Boolean).join('\n');
+    return estimateTokens(text);
+}
+
 async function readRequestMeta(input, init) {
     const request = typeof Request !== 'undefined' && input instanceof Request ? input : null;
     const url = typeof input === 'string' ? input : input?.url ?? '';
@@ -475,6 +501,7 @@ async function readRequestMeta(input, init) {
         method,
         bodyJson,
         model: bodyJson?.model ?? '',
+        inputTokensEstimate: estimateRequestInputTokens(bodyJson),
         authorization: headers.get('authorization') ?? headers.get('x-api-key') ?? '',
     };
 }
@@ -492,8 +519,42 @@ function isVoidRequest(meta) {
     return Boolean(meta.bodyJson?.messages && findModelPricing(meta.model));
 }
 
+function recordRequestShape(meta) {
+    const inputTokens = Number(meta?.inputTokensEstimate ?? 0);
+    if (!inputTokens) return;
+    const settings = getSettings();
+    const previous = lastRecordedRequest && Date.now() - lastRecordedRequest.at < 15000
+        ? lastRecordedRequest
+        : null;
+    const model = findModelPricing(meta.model) ?? previous?.model ?? findModelPricing();
+    const inputCredits = calculateCredits(inputTokens, 0, model) ?? 0;
+    const inputDelta = inputTokens - (previous?.inputTokens ?? 0);
+    const creditsDelta = inputCredits - (previous?.credits ?? 0);
+    settings.promptTokens += inputDelta;
+    settings.estimatedUsed += inputDelta;
+    settings.estimatedCredits = Math.max(0, settings.estimatedCredits + creditsDelta);
+    if (!previous) settings.requests += 1;
+    settings.lastInputTokens = inputTokens;
+    settings.lastRequestCredits = inputCredits;
+    settings.lastRequestExact = false;
+    lastRecordedRequest = {
+        inputTokens,
+        outputTokens: previous?.outputTokens ?? 0,
+        credits: inputCredits,
+        exactTokens: false,
+        exactCredits: false,
+        at: Date.now(),
+        model,
+    };
+    save();
+    updatePanel();
+    updateRequestMeter();
+}
+
 function parseSseUsage(text) {
     let result = {};
+    let outputText = '';
+    let reasoningText = '';
     for (const line of String(text).split(/\r?\n/)) {
         if (!line.startsWith('data:')) continue;
         const raw = line.slice(5).trim();
@@ -506,10 +567,16 @@ function parseSseUsage(text) {
             if (payload.model) result.model = payload.model;
             if (payload.credits_used != null) result.credits = Number(payload.credits_used);
             if (payload.void_billing?.charged_micro != null) result.credits = Number(payload.void_billing.charged_micro) / 1000000;
+            const delta = payload.choices?.[0]?.delta ?? payload.choices?.[0]?.message ?? payload.output_text ?? payload;
+            if (typeof delta?.content === 'string') outputText += delta.content;
+            if (typeof delta?.reasoning_content === 'string') reasoningText += delta.reasoning_content;
+            if (typeof delta?.reasoning === 'string') reasoningText += delta.reasoning;
         } catch {
             // Ignore non-JSON SSE lines and continue to the final usage block.
         }
     }
+    const observedOutputTokens = estimateTokens(outputText) + estimateTokens(reasoningText);
+    if (observedOutputTokens) result.outputTokens = result.outputTokens ?? observedOutputTokens;
     return result;
 }
 
@@ -576,6 +643,15 @@ function recordNetworkUsage(usageInfo) {
     updateMessageMeters();
 }
 
+function estimateResponseOutputTokens(payload) {
+    const choice = payload?.choices?.[0]?.message ?? payload?.choices?.[0]?.delta ?? payload;
+    const text = [choice?.content, choice?.reasoning, choice?.reasoning_content, payload?.output_text]
+        .map(flattenPromptText)
+        .filter(Boolean)
+        .join('\n');
+    return estimateTokens(text);
+}
+
 async function observeVoidResponse(meta, response) {
     if (!response?.clone) return;
     const contentType = response.headers.get('content-type') ?? '';
@@ -594,7 +670,7 @@ async function observeVoidResponse(meta, response) {
     const creditsHeader = response.headers.get('x-void-credits-charged') ?? response.headers.get('x-credits-used');
     let usageInfo = {
         inputTokens: usage.inputTokens,
-        outputTokens: usage.outputTokens,
+        outputTokens: usage.outputTokens ?? (parsed?.outputTokens || estimateResponseOutputTokens(nested)),
         credits: creditsHeader != null ? Number(creditsHeader) : usage.credits,
         model: nested?.model ?? parsed?.model ?? meta.model,
     };
@@ -613,7 +689,10 @@ function installNetworkObserver() {
         const response = await originalFetch(input, init);
         try {
             const meta = await readRequestMeta(input, init);
-            if (isVoidRequest(meta)) void observeVoidResponse(meta, response);
+            if (isVoidRequest(meta)) {
+                recordRequestShape(meta);
+                void observeVoidResponse(meta, response);
+            }
         } catch (error) {
             console.info('[Void Quota Saver] Response observer skipped', error);
         }
