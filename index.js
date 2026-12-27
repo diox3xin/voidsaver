@@ -185,7 +185,15 @@ async function loadModelCatalog() {
 function messageTokens(message) {
     const storedCount = Number(message?.extra?.token_count);
     if (Number.isFinite(storedCount) && storedCount > 0) return storedCount;
-    return estimateTokens(message?.mes ?? message?.content ?? '');
+    const text = [
+        message?.mes,
+        message?.content,
+        message?.reasoning,
+        message?.reasoning_content,
+        message?.extra?.reasoning,
+        message?.extra?.reasoning_content,
+    ].map(flattenPromptText).filter(Boolean).join('\n');
+    return estimateTokens(text);
 }
 
 function extractUsage(payload) {
